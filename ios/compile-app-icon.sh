@@ -9,7 +9,8 @@ ICON_DIR="$3"
 ICON_SOURCE="$ROOT/ios/NCLRG.icon"
 PARTIAL="$OUT/NCLRG-partial.plist"
 
-xcodebuild -version | grep -E '^Xcode 27(\.|$)'
+# Xcode version is selected by the CI workflow (DEVELOPER_DIR).
+xcodebuild -version
 test -f "$ICON_SOURCE/icon.json"
 test -d "$ICON_SOURCE/Assets"
 
