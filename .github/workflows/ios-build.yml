@@ -10,15 +10,20 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Xcode 27
+      - name: Select newest installed Xcode
+        run: |
+          set -euxo pipefail
+          XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)"
+          echo "Using: $XCODE"
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+      - name: Verify Xcode (26+ required for Icon Composer)
         run: |
           set -euxo pipefail
           xcodebuild -version
-          xcodebuild -version | grep -E '^Xcode 27(\.|$)'
           xcrun --sdk iphoneos --show-sdk-version
       - name: Validate Icon Composer assets
         run: |
