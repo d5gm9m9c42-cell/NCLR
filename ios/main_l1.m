@@ -56,6 +56,12 @@ extern void horizon_ios_set_text_input_hooks(void (*begin)(void), void (*end)(vo
            extensions:(NSArray<NSString *> *)extensions
              progress:(void (^)(NSString *line))progress
            completion:(void (^)(NSString *error, NSString *savedName))completion;
+// Modrinth public API (read-only, no token). Returns arrays of NSDictionary.
++ (NSArray *)searchModrinth:(NSString *)query
+                       type:(NSString *)projectType
+                      error:(NSString **)error;
++ (NSArray *)versionsForProject:(NSString *)projectId error:(NSString **)error;
++ (NSData *)fetchJSONSync:(NSString *)urlString error:(NSString **)error;
 @end
 
 static NSString *const NCLRPrepareProgressNotification = @"NCLRPrepareProgress";
@@ -4090,6 +4096,15 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
 @property (nonatomic, copy) NSString *noteText;
 @property (nonatomic, copy) NSArray<NSString *> *extensions;
 @property (nonatomic, copy) NSString *onlineButtonTitle;
+@property (nonatomic, copy) NSString *onlineProjectType; // Modrinth project_type: resourcepack / shader
+// Online Modrinth search/download flow
+- (void)onlineSearchTapped;
+- (void)performSearch:(NSString *)query;
+- (void)showResults:(NSArray *)hits;
+- (void)showVersionsForProject:(NSString *)projectId title:(NSString *)title;
+- (void)downloadVersion:(NSDictionary *)version title:(NSString *)title;
+- (void)showSimpleAlert:(NSString *)title message:(NSString *)message;
+- (void)configurePopover:(UIAlertController *)sheet;
 @end
 
 @implementation NCLRPackController
@@ -4116,14 +4131,22 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
                                                 subtitle:self.pageSubtitle ?: @"导入本地文件"
                                              actionTitle:@"导入" action:@selector(importTapped)]];
     UIView *onlineCard = [self card];
-    UIButton *onlineButton = [self button:(self.onlineButtonTitle ?: @"在线下载")
+    UIButton *searchButton = [self button:@"在线搜索下载（Modrinth）"
+                                   action:@selector(onlineSearchTapped) primary:YES];
+    UIButton *onlineButton = [self button:(self.onlineButtonTitle ?: @"粘贴直链下载")
                                    action:@selector(onlineDownloadTapped) primary:NO];
+    [onlineCard addSubview:searchButton];
     [onlineCard addSubview:onlineButton];
     [NSLayoutConstraint activateConstraints:@[
+        [searchButton.leadingAnchor constraintEqualToAnchor:onlineCard.leadingAnchor constant:16.0],
+        [searchButton.trailingAnchor constraintEqualToAnchor:onlineCard.trailingAnchor constant:-16.0],
+        [searchButton.topAnchor constraintEqualToAnchor:onlineCard.topAnchor constant:12.0],
+        [searchButton.heightAnchor constraintGreaterThanOrEqualToConstant:36.0],
         [onlineButton.leadingAnchor constraintEqualToAnchor:onlineCard.leadingAnchor constant:16.0],
         [onlineButton.trailingAnchor constraintEqualToAnchor:onlineCard.trailingAnchor constant:-16.0],
-        [onlineButton.topAnchor constraintEqualToAnchor:onlineCard.topAnchor constant:12.0],
+        [onlineButton.topAnchor constraintEqualToAnchor:searchButton.bottomAnchor constant:8.0],
         [onlineButton.bottomAnchor constraintEqualToAnchor:onlineCard.bottomAnchor constant:-12.0],
+        [onlineButton.heightAnchor constraintGreaterThanOrEqualToConstant:32.0],
     ]];
     [self.stack addArrangedSubview:onlineCard];
     NSArray<NSString *> *files = [[NSFileManager defaultManager]
@@ -4195,6 +4218,177 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
     [self presentViewController:picker animated:YES completion:nil];
+}
+
+// Step 1: ask for a keyword.
+- (void)onlineSearchTapped {
+    NSString *kind = [self.onlineProjectType isEqualToString:@"shader"] ? @"光影包" : @"资源包";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"搜索%@", kind]
+        message:[NSString stringWithFormat:@"从 Modrinth 搜索%@，点选后可下载并自动导入 Documents/%@。", kind, self.directoryName ?: @""]
+ preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"关键词，例如 faithful / complementary";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.returnKeyType = UIReturnKeySearch;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"搜索" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSString *query = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+            if (query.length == 0) query = kind;
+            [self performSearch:query];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Step 2: background search -> show results sheet on main queue.
+- (void)performSearch:(NSString *)query {
+    UIAlertController *loading = [UIAlertController alertControllerWithTitle:@"搜索中"
+        message:@"正在连接 Modrinth…" preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:loading animated:YES completion:nil];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *error = nil;
+        NSArray *hits = [NCLRRemoteImporter searchModrinth:query
+                                                      type:self.onlineProjectType ?: @"resourcepack"
+                                                     error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [loading dismissViewControllerAnimated:YES completion:^{
+                if (error || hits == nil) {
+                    [self showSimpleAlert:@"搜索失败" message:error ?: @"无法连接 Modrinth"];
+                    return;
+                }
+                if (hits.count == 0) {
+                    [self showSimpleAlert:@"没有结果" message:@"换个关键词试试。"];
+                    return;
+                }
+                [self showResults:hits];
+            }];
+        });
+    });
+}
+
+// Step 3: list matching projects; tapping one loads its versions.
+- (void)showResults:(NSArray *)hits {
+    NSString *kind = [self.onlineProjectType isEqualToString:@"shader"] ? @"光影包" : @"资源包";
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@（%lu）", kind, (unsigned long)hits.count]
+        message:@"选择一个，查看可下载版本" preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSDictionary *hit in hits) {
+        if (![hit isKindOfClass:NSDictionary.class]) continue;
+        NSString *title = NCLRString(hit[@"title"]) ?: @"(无标题)";
+        NSNumber *downloads = hit[@"downloads"];
+        NSString *sub = downloads ? [NSString stringWithFormat:@"↓ %ld", (long)downloads.integerValue] : @"";
+        NSString *label = sub.length ? [NSString stringWithFormat:@"%@  %@", title, sub] : title;
+        UIAlertActionStyle style = UIAlertActionStyleDefault;
+        [sheet addAction:[UIAlertAction actionWithTitle:label style:style handler:^(UIAlertAction *a) {
+            [self showVersionsForProject:NCLRString(hit[@"project_id"]) ?: @""
+                                title:title];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self configurePopover:sheet];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Step 4: list versions (release / beta / alpha) of the chosen project.
+- (void)showVersionsForProject:(NSString *)projectId title:(NSString *)title {
+    if (projectId.length == 0) { [self showSimpleAlert:@"出错了" message:@"项目 ID 无效"]; return; }
+    UIAlertController *loading = [UIAlertController alertControllerWithTitle:@"加载版本"
+        message:@"正在读取版本列表…" preferredStyle:UIAlertControllerStyleAlert];
+    [self presentViewController:loading animated:YES completion:nil];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSString *error = nil;
+        NSArray *versions = [NCLRRemoteImporter versionsForProject:projectId error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [loading dismissViewControllerAnimated:YES completion:^{
+                if (error || versions == nil) {
+                    [self showSimpleAlert:@"加载失败" message:error ?: @"无法读取版本列表"];
+                    return;
+                }
+                if (versions.count == 0) {
+                    [self showSimpleAlert:@"没有版本" message:@"该项目暂无可下载版本。"];
+                    return;
+                }
+                UIAlertController *sheet = [UIAlertController alertControllerWithTitle:title
+                    message:[NSString stringWithFormat:@"%lu 个版本（最新在前）", (unsigned long)versions.count]
+                    preferredStyle:UIAlertControllerStyleActionSheet];
+                NSInteger cap = MIN((NSInteger)versions.count, 20);
+                for (NSInteger i = 0; i < cap; i++) {
+                    NSDictionary *v = versions[i];
+                    if (![v isKindOfClass:NSDictionary.class]) continue;
+                    NSString *vn = NCLRString(v[@"version_number"]) ?: @"?";
+                    NSString *type = NCLRString(v[@"version_type"]) ?: @"release";
+                    NSArray *gv = v[@"game_versions"];
+                    NSString *game = [gv isKindOfClass:NSArray.class] && gv.count
+                        ? [gv componentsJoinedByString:@", "] : @"";
+                    NSString *label = game.length ? [NSString stringWithFormat:@"%@ · %@ · %@", vn, type, game]
+                                                  : [NSString stringWithFormat:@"%@ · %@", vn, type];
+                    [sheet addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault
+                        handler:^(UIAlertAction *a) { [self downloadVersion:v title:title]; }]];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+                [self configurePopover:sheet];
+                [self presentViewController:sheet animated:YES completion:nil];
+            }];
+        });
+    });
+}
+
+// Step 5: pick the primary file of a version and download it into the folder.
+- (void)downloadVersion:(NSDictionary *)version title:(NSString *)title {
+    NSArray *files = version[@"files"];
+    NSDictionary *primary = nil;
+    for (NSDictionary *f in files) {
+        if (![f isKindOfClass:NSDictionary.class]) continue;
+        if ([f[@"primary"] boolValue]) { primary = f; break; }
+    }
+    if (!primary && [files isKindOfClass:NSArray.class] && files.count) {
+        primary = files.firstObject;
+    }
+    NSString *url = NCLRString(primary[@"url"]) ?: @"";
+    NSString *filename = NCLRString(primary[@"filename"]) ?: @"";
+    if (url.length == 0) { [self showSimpleAlert:@"下载失败" message:@"该版本没有可用文件"]; return; }
+    NSString *ext = filename.pathExtension.lowercaseString;
+    if (ext.length == 0) ext = [NSURL URLWithString:url].pathExtension.lowercaseString;
+    NSArray *allowed = self.extensions ?: @[@"zip"];
+    if (allowed.count > 0 && ![allowed containsObject:ext]) {
+        [self showSimpleAlert:@"格式不支持"
+                      message:[NSString stringWithFormat:@"文件是 .%@，%@ 只接受 %@。",
+                               ext, self.pageTitle ?: @"此页面", [allowed componentsJoinedByString:@"/"]]];
+        return;
+    }
+    [self showSimpleAlert:@"开始下载"
+                  message:[NSString stringWithFormat:@"%@\n%@\n下载后自动导入 Documents/%@。", title, filename, self.directoryName ?: @""]];
+    [NCLRRemoteImporter downloadURL:url
+                      intoDirectory:[self directoryPath]
+                          extensions:allowed
+                            progress:^(NSString *line) {}
+                          completion:^(NSString *error, NSString *savedName) {
+        if (error) {
+            [self showSimpleAlert:@"下载失败" message:error];
+        } else {
+            if (self.onDataChanged) self.onDataChanged();
+            [self showSimpleAlert:@"下载成功"
+                          message:[NSString stringWithFormat:@"已导入：%@\n请在游戏中启用。", savedName]];
+        }
+    }];
+}
+
+// Helpers
+- (void)showSimpleAlert:(NSString *)title message:(NSString *)message {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)configurePopover:(UIAlertController *)sheet {
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2,
+            self.view.bounds.size.height / 2, 1, 1);
+        sheet.popoverPresentationController.permittedArrowDirections = 0;
+    }
 }
 
 - (void)onlineDownloadTapped {
@@ -6728,6 +6922,59 @@ didCompleteWithError:(NSError *)error {
         });
     });
 }
+
+// Modrinth public API: search projects. Synchronous; call from a background queue.
++ (NSArray *)searchModrinth:(NSString *)query
+                       type:(NSString *)projectType
+                      error:(NSString **)error {
+    NSString *q = [query stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: @"";
+    NSString *type = projectType.length > 0 ? projectType : @"resourcepack";
+    NSString *urlString = [NSString stringWithFormat:
+        @"https://api.modrinth.com/v2/search?query=%@&limit=20&project_type=%@", q, type];
+    NSData *data = [self fetchJSONSync:urlString error:error];
+    if (data == nil) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    id hits = [json isKindOfClass:NSDictionary.class] ? json[@"hits"] : nil;
+    return [hits isKindOfClass:NSArray.class] ? hits : @[];
+}
+
+// Modrinth public API: list versions of a project (newest first).
++ (NSArray *)versionsForProject:(NSString *)projectId error:(NSString **)error {
+    NSString *pid = [projectId stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]] ?: @"";
+    NSString *urlString = [NSString stringWithFormat:@"https://api.modrinth.com/v2/project/%@/version", pid];
+    NSData *data = [self fetchJSONSync:urlString error:error];
+    if (data == nil) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    return [json isKindOfClass:NSArray.class] ? json : @[];
+}
+
+// Shared synchronous GET helper for Modrinth JSON endpoints.
++ (NSData *)fetchJSONSync:(NSString *)urlString error:(NSString **)error {
+    NSURL *address = [NSURL URLWithString:urlString];
+    if (!address) { if (error) *error = @"链接无效"; return nil; }
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+    config.timeoutIntervalForRequest = 20;
+    config.timeoutIntervalForResource = 40;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:address];
+    [request setValue:@"NCLR-Launcher/1.0 (dev.zrxmaxlnx.nclr)" forHTTPHeaderField:@"User-Agent"];
+    __block NSData *result = nil;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *err) {
+        NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+        if (err || status != 200 || data == nil) {
+            failure = err.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)status];
+        } else {
+            result = data;
+        }
+        dispatch_semaphore_signal(finished);
+    }] resume];
+    dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+    [session finishTasksAndInvalidate];
+    if (failure && error) *error = failure;
+    return result;
+}
 @end
 
 /// First-run resource preparation: official jar and assets in, hzr-device out.
@@ -7468,8 +7715,9 @@ static CIContext *NCLRTransitionCIContext(void) {
             c.directoryName = @"shaderpacks";
             c.emptyText = @"还没有光影包。点击右上角导入 .zip / .hshader，或直接放入 shaderpacks 文件夹。";
             c.extensions = @[@"zip", @"hshader"];
-            c.onlineButtonTitle = @"在线下载光影包 (.zip / .hshader)";
-            c.noteText = @"目录：Documents/shaderpacks。经典 shaders/ 文件夹、.zip 或 .hshader 都可被 Horizon 读取。";
+            c.onlineButtonTitle = @"粘贴直链下载 (.zip / .hshader)";
+            c.onlineProjectType = @"shader";
+            c.noteText = @"目录：Documents/shaderpacks。用「在线搜索下载」浏览 Modrinth 光影包，或粘贴直链。经典 shaders/ 文件夹、.zip 或 .hshader 都可被 Horizon 读取。";
             controller = c;
             break;
         }
@@ -7480,8 +7728,9 @@ static CIContext *NCLRTransitionCIContext(void) {
             c.directoryName = @"resourcepacks";
             c.emptyText = @"还没有资源包。点击右上角导入 .zip，或直接放入 resourcepacks 文件夹。";
             c.extensions = @[@"zip"];
-            c.onlineButtonTitle = @"在线下载资源包 (.zip)";
-            c.noteText = @"目录：Documents/resourcepacks。导入后在游戏内资源包页面启用。";
+            c.onlineButtonTitle = @"粘贴直链下载 (.zip)";
+            c.onlineProjectType = @"resourcepack";
+            c.noteText = @"目录：Documents/resourcepacks。用「在线搜索下载」浏览 Modrinth 资源包，或粘贴直链。导入后在游戏内资源包页面启用。";
             controller = c;
             break;
         }
