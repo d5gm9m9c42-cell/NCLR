@@ -47,6 +47,17 @@ extern void horizon_ios_set_text_input_hooks(void (*begin)(void), void (*end)(vo
 @end
 
 @class NCLRResourcePreparer;
+
+// Forward declaration: the online-download buttons (mod / resource-pack /
+// shader-pack pages) call this class earlier in the file than its definition.
+@interface NCLRRemoteImporter : NSObject
++ (void)downloadURL:(NSString *)urlString
+       intoDirectory:(NSString *)directory
+           extensions:(NSArray<NSString *> *)extensions
+             progress:(void (^)(NSString *line))progress
+           completion:(void (^)(NSString *error, NSString *savedName))completion;
+@end
+
 static NSString *const NCLRPrepareProgressNotification = @"NCLRPrepareProgress";
 static NSString *const NCLRPrepareFinishedNotification = @"NCLRPrepareFinished";
 static NSString *const NCLRAvatarUpdatedNotification = @"NCLRAvatarUpdated";
@@ -6664,14 +6675,6 @@ didCompleteWithError:(NSError *)error {
 /// The download runs on a background queue and reports progress on the main
 /// queue. Only https URLs are accepted; the file extension is validated
 /// against the destination page before the file is moved into place.
-@interface NCLRRemoteImporter : NSObject
-+ (void)downloadURL:(NSString *)urlString
-       intoDirectory:(NSString *)directory
-           extensions:(NSArray<NSString *> *)extensions
-             progress:(void (^)(NSString *line))progress
-           completion:(void (^)(NSString *error, NSString *savedName))completion;
-@end
-
 @implementation NCLRRemoteImporter
 + (void)downloadURL:(NSString *)urlString
        intoDirectory:(NSString *)directory
