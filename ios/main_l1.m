@@ -3921,6 +3921,16 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     [self.stack addArrangedSubview:[self headerWithTitle:@"模组"
                                                 subtitle:@"导入、启用和删除本地模组"
                                              actionTitle:@"导入模组" action:@selector(importTapped)]];
+    UIView *onlineCard = [self card];
+    UIButton *onlineButton = [self button:@"在线下载模组 (.hmod)" action:@selector(onlineDownloadTapped) primary:NO];
+    [onlineCard addSubview:onlineButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [onlineButton.leadingAnchor constraintEqualToAnchor:onlineCard.leadingAnchor constant:16.0],
+        [onlineButton.trailingAnchor constraintEqualToAnchor:onlineCard.trailingAnchor constant:-16.0],
+        [onlineButton.topAnchor constraintEqualToAnchor:onlineCard.topAnchor constant:12.0],
+        [onlineButton.bottomAnchor constraintEqualToAnchor:onlineCard.bottomAnchor constant:-12.0],
+    ]];
+    [self.stack addArrangedSubview:onlineCard];
     NSString *refusals = NCLRWasmRefusalText();
     if (refusals.length > 0) {
         UIView *warning = [self card];
@@ -4001,6 +4011,44 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     [self presentViewController:picker animated:YES completion:nil];
 }
 
+- (void)onlineDownloadTapped {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"在线下载模组"
+        message:@"粘贴 .hmod 的 https 直链。下载后会自动导入 Documents/horizon-mods。"
+ preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"https://…/xxx.hmod";
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"下载" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSString *url = alert.textFields.firstObject.text ?: @"";
+            [NCLRRemoteImporter downloadURL:url
+                intoDirectory:NCLRStore.shared.modsDirectory
+                    extensions:@[@"hmod"]
+                      progress:^(NSString *line) {}
+                    completion:^(NSString *error, NSString *savedName) {
+                        if (error) {
+                            UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"下载失败"
+                                message:error preferredStyle:UIAlertControllerStyleAlert];
+                            [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                            [self presentViewController:fail animated:YES completion:nil];
+                        } else {
+                            [NCLRStore.shared reloadMods];
+                            if (self.onDataChanged) self.onDataChanged();
+                            UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"下载成功"
+                                message:[NSString stringWithFormat:@"已导入：%@\n请重新启动游戏生效。", savedName]
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+                            [ok addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                            [self presentViewController:ok animated:YES completion:nil];
+                        }
+                    }];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSString *error = nil;
@@ -4030,6 +4078,7 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
 @property (nonatomic, copy) NSString *emptyText;
 @property (nonatomic, copy) NSString *noteText;
 @property (nonatomic, copy) NSArray<NSString *> *extensions;
+@property (nonatomic, copy) NSString *onlineButtonTitle;
 @end
 
 @implementation NCLRPackController
@@ -4055,6 +4104,17 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     [self.stack addArrangedSubview:[self headerWithTitle:self.pageTitle ?: @"文件"
                                                 subtitle:self.pageSubtitle ?: @"导入本地文件"
                                              actionTitle:@"导入" action:@selector(importTapped)]];
+    UIView *onlineCard = [self card];
+    UIButton *onlineButton = [self button:(self.onlineButtonTitle ?: @"在线下载")
+                                   action:@selector(onlineDownloadTapped) primary:NO];
+    [onlineCard addSubview:onlineButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [onlineButton.leadingAnchor constraintEqualToAnchor:onlineCard.leadingAnchor constant:16.0],
+        [onlineButton.trailingAnchor constraintEqualToAnchor:onlineCard.trailingAnchor constant:-16.0],
+        [onlineButton.topAnchor constraintEqualToAnchor:onlineCard.topAnchor constant:12.0],
+        [onlineButton.bottomAnchor constraintEqualToAnchor:onlineCard.bottomAnchor constant:-12.0],
+    ]];
+    [self.stack addArrangedSubview:onlineCard];
     NSArray<NSString *> *files = [[NSFileManager defaultManager]
         contentsOfDirectoryAtPath:self.directoryPath error:nil];
     NSMutableArray<NSString *> *shown = [NSMutableArray array];
@@ -4124,6 +4184,47 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
     [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)onlineDownloadTapped {
+    NSString *types = [self.extensions componentsJoinedByString:@"/"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"在线下载"
+        message:[NSString stringWithFormat:@"粘贴 %@ 文件的 https 直链，下载后自动导入 Documents/%@。",
+                 types, self.directoryName ?: @""]
+ preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = [NSString stringWithFormat:@"https://…/xxx.%@", self.extensions.firstObject ?: @"zip"];
+        field.keyboardType = UIKeyboardTypeURL;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"下载" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSString *url = alert.textFields.firstObject.text ?: @"";
+            NSString *dir = [self directoryPath];
+            NSArray *exts = self.extensions ?: @[];
+            [NCLRRemoteImporter downloadURL:url
+                intoDirectory:dir
+                    extensions:exts
+                      progress:^(NSString *line) {}
+                    completion:^(NSString *error, NSString *savedName) {
+                        if (error) {
+                            UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"下载失败"
+                                message:error preferredStyle:UIAlertControllerStyleAlert];
+                            [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                            [self presentViewController:fail animated:YES completion:nil];
+                        } else {
+                            if (self.onDataChanged) self.onDataChanged();
+                            UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"下载成功"
+                                message:[NSString stringWithFormat:@"已导入：%@\n请在游戏中启用。", savedName]
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+                            [ok addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                            [self presentViewController:ok animated:YES completion:nil];
+                        }
+                    }];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
@@ -6556,6 +6657,76 @@ didCompleteWithError:(NSError *)error {
 }
 @end
 
+#pragma mark - Remote import (NCLR extension)
+
+/// Downloads a remote file into one of the app's import directories. Used by
+/// the "在线下载" buttons on the mod / resource-pack / shader-pack pages.
+/// The download runs on a background queue and reports progress on the main
+/// queue. Only https URLs are accepted; the file extension is validated
+/// against the destination page before the file is moved into place.
+@interface NCLRRemoteImporter : NSObject
++ (void)downloadURL:(NSString *)urlString
+       intoDirectory:(NSString *)directory
+           extensions:(NSArray<NSString *> *)extensions
+             progress:(void (^)(NSString *line))progress
+           completion:(void (^)(NSString *error, NSString *savedName))completion;
+@end
+
+@implementation NCLRRemoteImporter
++ (void)downloadURL:(NSString *)urlString
+       intoDirectory:(NSString *)directory
+           extensions:(NSArray<NSString *> *)extensions
+             progress:(void (^)(NSString *line))progress
+           completion:(void (^)(NSString *error, NSString *savedName))completion {
+    void (^done)(NSString *, NSString *) = completion ?: ^(NSString *e, NSString *n){};
+    void (^report)(NSString *) = progress ?: ^(NSString *l){};
+    NSURL *address = [NSURL URLWithString:urlString];
+    if (![address.scheme.lowercaseString isEqualToString:@"https"] || address.host.length == 0) {
+        done(@"只支持 https 下载链接", nil);
+        return;
+    }
+    NSString *name = address.lastPathComponent ?: @"";
+    if (name.length == 0) { done(@"链接里没有文件名", nil); return; }
+    NSString *ext = name.pathExtension.lowercaseString;
+    if (extensions.count > 0 && ![extensions containsObject:ext]) {
+        done([NSString stringWithFormat:@"文件类型不支持：.%@（需要 %@）",
+              ext, [extensions componentsJoinedByString:@"/"]], nil);
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+        config.timeoutIntervalForRequest = 30;
+        config.timeoutIntervalForResource = 600;
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+        __block NSString *failure = nil;
+        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+        NSURLSessionDataTask *task = [session dataTaskWithURL:address
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+                if (error || status != 200 || data == nil) {
+                    failure = error.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)status];
+                } else {
+                    NCLRCreateDirectory(directory);
+                    NSString *target = [directory stringByAppendingPathComponent:name];
+                    [[NSFileManager defaultManager] removeItemAtPath:target error:nil];
+                    NSError *writeError = nil;
+                    if (![data writeToFile:target options:NSDataWritingAtomic error:&writeError]) {
+                        failure = writeError.localizedDescription ?: @"写入文件失败";
+                    }
+                }
+                dispatch_semaphore_signal(finished);
+            }];
+        dispatch_async(dispatch_get_main_queue(), ^{ report(@"正在连接…"); });
+        [task resume];
+        dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
+        [session finishTasksAndInvalidate];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done(failure, failure ? nil : name);
+        });
+    });
+}
+@end
+
 /// First-run resource preparation: official jar and assets in, hzr-device out.
 /// Runs on a background queue; progress strings go back to the main queue.
 @implementation NCLRResourcePreparer {
@@ -7294,6 +7465,7 @@ static CIContext *NCLRTransitionCIContext(void) {
             c.directoryName = @"shaderpacks";
             c.emptyText = @"还没有光影包。点击右上角导入 .zip / .hshader，或直接放入 shaderpacks 文件夹。";
             c.extensions = @[@"zip", @"hshader"];
+            c.onlineButtonTitle = @"在线下载光影包 (.zip / .hshader)";
             c.noteText = @"目录：Documents/shaderpacks。经典 shaders/ 文件夹、.zip 或 .hshader 都可被 Horizon 读取。";
             controller = c;
             break;
@@ -7305,6 +7477,7 @@ static CIContext *NCLRTransitionCIContext(void) {
             c.directoryName = @"resourcepacks";
             c.emptyText = @"还没有资源包。点击右上角导入 .zip，或直接放入 resourcepacks 文件夹。";
             c.extensions = @[@"zip"];
+            c.onlineButtonTitle = @"在线下载资源包 (.zip)";
             c.noteText = @"目录：Documents/resourcepacks。导入后在游戏内资源包页面启用。";
             controller = c;
             break;
