@@ -402,6 +402,37 @@ static NSString *NCLRString(id value) {
     return [value isKindOfClass:[NSString class]] ? value : nil;
 }
 
+// Rewrite Mojang's official download hosts to a mainland-China mirror so the
+// first-run resource preparation does not stall behind piston-meta/piston-data
+// (which are frequently unreachable or extremely slow from CN networks).
+// The SHA-1 checks downstream are unchanged, so a bad mirror file is rejected.
+static NSString *NCLRMirrorHost(NSString *urlString) {
+    if (urlString.length == 0) return urlString;
+    NSDictionary *hosts = @{
+        @"piston-meta.mojang.com": @"bmclapi2.bangbang93.com",
+        @"piston-data.mojang.com": @"bmclapi2.bangbang93.com",
+        @"launchermeta.mojang.com": @"bmclapi2.bangbang93.com",
+        @"resources.download.minecraft.net": @"bmclapi2.bangbang93.com",
+    };
+    NSURL *url = [NSURL URLWithString:urlString];
+    NSString *host = url.host.lowercaseString;
+    NSString *mirror = host ? hosts[host] : nil;
+    if (mirror.length == 0 || host.length == 0) return urlString;
+    NSString *path = url.path ?: @"";
+    // Mojang uses three different path shapes; map each to BMCLAPI's layout.
+    // client.jar: /v1/objects/<sha1>/client.jar  ->  /version/26.3/client
+    if ([host isEqualToString:@"piston-data.mojang.com"] && [path containsString:@"/client.jar"]) {
+        return @"https://bmclapi2.bangbang93.com/version/26.3/client";
+    }
+    // assetIndex/packages: /v1/packages/<sha1>/<id>.json -> /version/26.3/json? no;
+    // keep the object path on the mirror (BMCLAPI mirrors /v1/packages too).
+    NSString *user = url.user ? [NSString stringWithFormat:@"%@@", url.user] : @"";
+    NSNumber *port = url.port;
+    NSString *portPart = port ? [NSString stringWithFormat:@":%@", port] : @"";
+    NSString *query = url.query ? [NSString stringWithFormat:@"?%@", url.query] : @"";
+    return [NSString stringWithFormat:@"%@://%@%@%@%@%@", url.scheme, user, mirror, portPart, path, query];
+}
+
 static NSString *NCLRDocuments(void) {
     NSArray<NSString *> *paths =
         NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -6772,10 +6803,18 @@ static NSString *const NCLRBackgroundSessionIdentifier = @"dev.zrxmaxlnx.nclr.re
             };
         }
         [task resume];
+        // Watchdog: a stalled CDN connection must not hang preparation forever.
+        // If no completion arrives within 90s, cancel this attempt and retry.
+        NSTimeInterval waitStart = NSProcessInfo.processInfo.systemUptime;
         while (dispatch_semaphore_wait(finished,
                 dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC))) {
             if (received) received((unsigned long long)MAX(0, task.countOfBytesReceived));
             if (self.cancelled) {
+                [task cancel];
+                break;
+            }
+            if (NSProcessInfo.processInfo.systemUptime - waitStart > 90.0) {
+                failure = @"连接超时（已自动重试）";
                 [task cancel];
                 break;
             }
@@ -7030,12 +7069,15 @@ didCompleteWithError:(NSError *)error {
             [task resume];
         }
         if (task == nil) break;
-        if (received) {
-            while (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC))) {
-                received((unsigned long long)MAX(0, task.countOfBytesReceived));
+        NSTimeInterval waitStart = NSProcessInfo.processInfo.systemUptime;
+        while (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC))) {
+            if (received) received((unsigned long long)MAX(0, task.countOfBytesReceived));
+            if (self.cancelRequested) { [task cancel]; break; }
+            if (NSProcessInfo.processInfo.systemUptime - waitStart > 60.0) {
+                failure = @"连接超时（已自动重试）";
+                [task cancel];
+                break;
             }
-        } else {
-            dispatch_semaphore_wait(finished, DISPATCH_TIME_FOREVER);
         }
         if (!self.cancelRequested && result != nil) return result;
         if (received) received(0);
@@ -7050,6 +7092,7 @@ didCompleteWithError:(NSError *)error {
     NSString *hash = metadata[@"sha1"];
     if (data != nil && [NCLRSHA1Hex(data) isEqualToString:hash]) return data;
     NSString *urlString = NCLRString(metadata[@"url"]);
+    urlString = NCLRMirrorHost(urlString);
     NSURL *url = urlString.length ? [NSURL URLWithString:urlString] : nil;
     if (url == nil) {
         if (error) *error = @"下载地址无效";
@@ -7123,8 +7166,8 @@ didCompleteWithError:(NSError *)error {
         NCLRCreateDirectory(objects);
         NSString *error = nil;
 
-        report(@"读取 Mojang 版本清单…", 0.01);
-        NSData *manifestData = [self download:@"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" error:&error];
+        report(@"读取版本清单…", 0.01);
+        NSData *manifestData = [self download:NCLRMirrorHost(@"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json") error:&error];
         if (manifestData == nil) { finish(error); return; }
         id manifest = [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil];
         id versions = [manifest isKindOfClass:NSDictionary.class] ? manifest[@"versions"] : nil;
@@ -7140,7 +7183,7 @@ didCompleteWithError:(NSError *)error {
         if (versionURL == nil) { finish(@"Mojang 清单里没有 26.3"); return; }
 
         report(@"读取 26.3 版本信息…", 0.02);
-        NSData *versionData = [self download:versionURL error:&error];
+        NSData *versionData = [self download:NCLRMirrorHost(versionURL) error:&error];
         if (versionData == nil) { finish(error); return; }
         id version = [NSJSONSerialization JSONObjectWithData:versionData options:0 error:nil];
         id downloads = [version isKindOfClass:NSDictionary.class] ? version[@"downloads"] : nil;
@@ -7232,7 +7275,7 @@ didCompleteWithError:(NSError *)error {
                     NSString *folder = [objects stringByAppendingPathComponent:prefix];
                     NCLRCreateDirectory(folder);
                     NSString *file = [folder stringByAppendingPathComponent:hash];
-                    NSString *url = [NSString stringWithFormat:@"https://resources.download.minecraft.net/%@/%@", prefix, hash];
+                    NSString *url = NCLRMirrorHost([NSString stringWithFormat:@"https://resources.download.minecraft.net/%@/%@", prefix, hash]);
                     NSString *oneError = nil;
                     NSData *data = [[NCLRBackgroundDownloads shared]
                         downloadURL:[NSURL URLWithString:url]
