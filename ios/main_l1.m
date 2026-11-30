@@ -62,6 +62,11 @@ extern void horizon_ios_set_text_input_hooks(void (*begin)(void), void (*end)(vo
                       error:(NSString **)error;
 + (NSArray *)versionsForProject:(NSString *)projectId error:(NSString **)error;
 + (NSData *)fetchJSONSync:(NSString *)urlString error:(NSString **)error;
+// Generic authlib-injector / Yggdrasil authentication. Returns selected profile.
++ (NSDictionary *)authenticateWithServer:(NSString *)server
+                                    user:(NSString *)user
+                                password:(NSString *)password
+                                   error:(NSString **)error;
 @end
 
 static NSString *const NCLRPrepareProgressNotification = @"NCLRPrepareProgress";
@@ -245,6 +250,51 @@ static NSDictionary *NCLRActiveOfflineProfile(void) {
     return profiles.firstObject;
 }
 
+/// Create (or reuse) an offline account for `name` and mark it active.
+/// Returns the resulting profile dict, or nil if the name is invalid.
+static NSDictionary *NCLRSetActiveOfflinePlayer(NSString *name) {
+    NSString *player = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (NCLRAvatarURLForName(player) == nil) return nil;
+    NSString *directory = NCLROfflineDirectory();
+    [NSFileManager.defaultManager createDirectoryAtPath:directory
+                          withIntermediateDirectories:YES attributes:nil error:nil];
+    // Clear the active flag on every existing account.
+    for (NSString *file in [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil]) {
+        if (![file.pathExtension.lowercaseString isEqualToString:@"json"]) continue;
+        NSString *p = [directory stringByAppendingPathComponent:file];
+        NSData *d = [NSData dataWithContentsOfFile:p];
+        id json = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (![json isKindOfClass:NSDictionary.class]) continue;
+        NSMutableDictionary *m = [json mutableCopy];
+        m[@"active"] = @NO;
+        NSData *out = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+        [out writeToFile:p atomically:YES];
+    }
+    // Reuse the matching account file if present, otherwise make a new one.
+    NSString *file = nil;
+    NSDictionary *existing = nil;
+    for (NSDictionary *profile in NCLROfflineProfiles()) {
+        if ([NCLRString(profile[@"name"]) isEqualToString:player]) {
+            file = NCLRString(profile[@"file"]);
+            existing = profile;
+            break;
+        }
+    }
+    if (file.length == 0) file = [NSString stringWithFormat:@"offline-%@.json",
+                                  NSUUID.UUID.UUIDString.lowercaseString];
+    NSString *path = [directory stringByAppendingPathComponent:file];
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    id parsed = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    NSMutableDictionary *account = [parsed isKindOfClass:NSDictionary.class]
+        ? [parsed mutableCopy] : [NSMutableDictionary dictionary];
+    account[@"name"] = player;
+    account[@"uuid"] = NCLROfflineUUID(player);
+    account[@"active"] = @YES;
+    NSData *out = [NSJSONSerialization dataWithJSONObject:account options:0 error:nil];
+    if (![out writeToFile:path atomically:YES]) return nil;
+    return @{ @"name": player, @"uuid": account[@"uuid"], @"file": file, @"active": @YES };
+}
+
 @class NCLRRootController;
 typedef NS_ENUM(NSInteger, NCLRThemeMode) {
     NCLRThemeModeSystem = 0,
@@ -265,6 +315,76 @@ static BOOL NCLRPageTransitionBlurEnabled(void) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSNumber *saved = [defaults objectForKey:kNCLRPageTransitionBlurKey];
     return saved == nil ? NO : saved.boolValue;
+}
+
+#pragma mark - PCL2 appearance: custom background + accent color
+// The launcher background can be a user-picked image (stored in Documents) or
+// one of the built-in PCL-style gradients. A notification repaints every page.
+static NSString *const kNCLRBackgroundImageKey = @"NCLRBackgroundImageName";
+static NSString *const kNCLRBackgroundGradientKey = @"NCLRBackgroundGradientIndex";
+static NSString *const kNCLRCustomAccentKey = @"NCLRCustomAccentIndex";
+static NSString *const NCLRAppearanceChangedNotification = @"NCLRAppearanceChanged";
+
+static NSString *NCLRBackgroundDirectory(void) {
+    NSString *dir = [NCLRDocuments() stringByAppendingPathComponent:@"background"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                          withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+
+static NSString *NCLRBackgroundImagePath(void) {
+    NSString *name = [NSUserDefaults.standardUserDefaults stringForKey:kNCLRBackgroundImageKey];
+    if (name.length == 0) return nil;
+    NSString *path = [NCLRBackgroundDirectory() stringByAppendingPathComponent:name];
+    return [NSFileManager.defaultManager fileExistsAtPath:path] ? path : nil;
+}
+
+// PCL-style preset gradient backgrounds, as (top, bottom) RGB triplets.
+static NSArray<NSArray<NSNumber *> *> *NCLRBackgroundGradients(void) {
+    return @[
+        @[@0.86f, @0.91f, @0.98f, @0.74f, @0.83f, @0.96f], // default light blue
+        @[@0.42f, @0.55f, @1.00f, @0.66f, @0.42f, @0.94f], // blue-purple
+        @[@0.04f, @0.66f, @0.63f, @0.12f, @0.83f, @0.63f], // teal
+        @[@1.00f, @0.60f, @0.35f, @0.95f, @0.44f, @0.62f], // sunset
+        @[@0.11f, @0.16f, @0.29f, @0.29f, @0.44f, @0.65f], // deep space
+    ];
+}
+
+// Returns the gradient layer used behind all pages. Callers install it as the
+// view's layer background; a custom image takes priority over a gradient.
+static CAGradientLayer *NCLRBackdropLayer(CGRect bounds) {
+    CAGradientLayer *layer = [CAGradientLayer layer];
+    layer.frame = bounds;
+    NSInteger idx = [NSUserDefaults.standardUserDefaults integerForKey:kNCLRBackgroundGradientKey];
+    NSArray *gradients = NCLRBackgroundGradients();
+    if (idx < 0 || idx >= (NSInteger)gradients.count) idx = 0;
+    NSArray<NSNumber *> *g = gradients[idx];
+    UIColor *top = [UIColor colorWithRed:g[0].floatValue green:g[1].floatValue blue:g[2].floatValue alpha:1];
+    UIColor *bottom = [UIColor colorWithRed:g[3].floatValue green:g[4].floatValue blue:g[5].floatValue alpha:1];
+    layer.colors = @[(id)top.CGColor, (id)bottom.CGColor];
+    layer.startPoint = CGPointMake(0, 0);
+    layer.endPoint = CGPointMake(1, 1);
+    return layer;
+}
+
+// Accent colors selectable in Settings.
+static NSArray<NSArray<NSNumber *> *> *NCLRAccentPalette(void) {
+    return @[
+        @[@0.36f, @0.62f, @0.98f], // PCL blue
+        @[@0.00f, @0.66f, @0.56f], // green
+        @[@0.55f, @0.42f, @0.94f], // purple
+        @[@0.94f, @0.38f, @0.42f], // red
+        @[@0.90f, @0.54f, @0.24f], // orange
+        @[@0.35f, @0.38f, @0.45f], // gray
+    ];
+}
+
+static UIColor *NCLRCustomAccentColor(void) {
+    NSInteger idx = [NSUserDefaults.standardUserDefaults integerForKey:kNCLRCustomAccentKey];
+    NSArray *palette = NCLRAccentPalette();
+    if (idx < 0 || idx >= (NSInteger)palette.count) idx = 0;
+    NSArray<NSNumber *> *c = palette[idx];
+    return [UIColor colorWithRed:c[0].floatValue green:c[1].floatValue blue:c[2].floatValue alpha:1];
 }
 
 static NSInteger NCLRResourceDownloadConcurrency(void) {
@@ -365,8 +485,15 @@ static UIColor *NCLRBorder(void) {
 }
 
 static UIColor *NCLRAccent(void) {
-    return NCLRDarkMode ? [UIColor colorWithRed:0.30 green:0.85 blue:0.68 alpha:1]
-                        : [UIColor colorWithRed:0.05 green:0.39 blue:0.31 alpha:1];
+    // PCL2-style accent. If the user picked a custom color in Settings, use it;
+    // otherwise fall back to the default blue tuned for dark / light mode.
+    NSInteger custom = [NSUserDefaults.standardUserDefaults integerForKey:kNCLRCustomAccentKey];
+    if ([NSUserDefaults.standardUserDefaults objectForKey:kNCLRCustomAccentKey] != nil) {
+        return NCLRCustomAccentColor();
+    }
+    (void)custom;
+    return NCLRDarkMode ? [UIColor colorWithRed:0.36 green:0.62 blue:0.98 alpha:1]
+                        : [UIColor colorWithRed:0.13 green:0.46 blue:0.88 alpha:1];
 }
 
 static UIColor *NCLRSidebarSelectionColor(void) {
@@ -2573,9 +2700,67 @@ typedef void (^NCLRAuthCompletion)(NSString *token, NSString *name, NSString *er
 @property (nonatomic, weak) UIViewController *presenter;
 @property (nonatomic, strong) SFSafariViewController *authSafari;
 @property (nonatomic, copy) void (^progressHandler)(CGFloat fraction, NSString *status);
+- (NSDictionary *)loginOfflineWithName:(NSString *)name;
+// Import an authenticated external (authlib-injector) profile by name+uuid.
+- (NSDictionary *)loginExternalProfile:(NSDictionary *)external;
 @end
 
 @implementation NCLRAuth
+- (NSDictionary *)loginOfflineWithName:(NSString *)name {
+    NSDictionary *profile = NCLRSetActiveOfflinePlayer(name);
+    if (profile == nil) return nil;
+    // Signing in with an offline name replaces any Microsoft session.
+    self.token = nil;
+    self.avatarURL = nil;
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kNCLRAccountUUIDKey];
+    [[NSUserDefaults standardUserDefaults] removeObjectForKey:kNCLRAccountNameKey];
+    NCLRKeychainWrite(nil);
+    unsetenv("HORIZON_SESSION_FILE");
+    self.offlineProfile = profile;
+    self.name = profile[@"name"];
+    self.uuid = profile[@"uuid"];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NCLRAvatarUpdatedNotification object:nil];
+    return profile;
+}
+
+- (NSDictionary *)loginExternalProfile:(NSDictionary *)external {
+    NSString *player = NCLRString(external[@"name"]);
+    NSString *uuid = [[NCLRString(external[@"uuid"]) stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString];
+    if (NCLRAvatarURLForName(player) == nil || uuid.length != 32) return nil;
+    NSString *directory = NCLROfflineDirectory();
+    [NSFileManager.defaultManager createDirectoryAtPath:directory
+                          withIntermediateDirectories:YES attributes:nil error:nil];
+    for (NSString *file in [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil]) {
+        if (![file.pathExtension.lowercaseString isEqualToString:@"json"]) continue;
+        NSString *p = [directory stringByAppendingPathComponent:file];
+        NSData *d = [NSData dataWithContentsOfFile:p];
+        id json = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (![json isKindOfClass:NSDictionary.class]) continue;
+        NSMutableDictionary *m = [json mutableCopy];
+        m[@"active"] = @NO;
+        NSData *o = [NSJSONSerialization dataWithJSONObject:m options:0 error:nil];
+        [o writeToFile:p atomically:YES];
+    }
+    NSString *file = [NSString stringWithFormat:@"ext-%@.json", uuid];
+    NSString *path = [directory stringByAppendingPathComponent:file];
+    NSMutableDictionary *account = [@{
+        @"name": player, @"uuid": uuid, @"active": @YES,
+        @"external": external[@"server"] ?: @"", @"accessToken": external[@"accessToken"] ?: @"",
+    } mutableCopy];
+    NSData *out = [NSJSONSerialization dataWithJSONObject:account options:0 error:nil];
+    if (![out writeToFile:path atomically:YES]) return nil;
+    self.token = nil;
+    self.avatarURL = nil;
+    NCLRKeychainWrite(nil);
+    unsetenv("HORIZON_SESSION_FILE");
+    NSDictionary *profile = @{ @"name": player, @"uuid": uuid, @"file": file, @"active": @YES };
+    self.offlineProfile = profile;
+    self.name = player;
+    self.uuid = uuid;
+    [[NSNotificationCenter defaultCenter] postNotificationName:NCLRAvatarUpdatedNotification object:nil];
+    return profile;
+}
+
 + (instancetype)shared {
     static NCLRAuth *auth;
     static dispatch_once_t once;
@@ -3343,15 +3528,47 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
 }
 @end
 
-@interface NCLRHomeController : NCLRPageController
+@interface NCLRHomeController : NCLRPageController <UITextFieldDelegate>
 @property (nonatomic, strong) UILabel *prepareStatusLabel;
 @property (nonatomic, strong) UIButton *launchButton;
 @property (nonatomic, strong) UIButton *cancelLaunchDownload;
 @property (nonatomic, strong) UIProgressView *launchProgress;
+@property (nonatomic, strong) UITextField *nameField;
 @property (nonatomic) BOOL checkingAccount;
+- (void)quickLoginTapped;
 @end
 
 @implementation NCLRHomeController
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [textField resignFirstResponder];
+    [self quickLoginTapped];
+    return YES;
+}
+
+- (void)quickLoginTapped {
+    NSString *name = [self.nameField.text stringByTrimmingCharactersInSet:
+                      NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (name.length == 0) {
+        [self showLaunchError:@"请先输入玩家名。"];
+        return;
+    }
+    NSDictionary *profile = [NCLRAuth.shared loginOfflineWithName:name];
+    if (profile == nil) {
+        [self showLaunchError:@"玩家名无效。请使用 1–16 位英文字母、数字或下划线。"];
+        return;
+    }
+    // Reload this page so the 3D stage and stats reflect the new account.
+    [self.nameField resignFirstResponder];
+    UIAlertController *done = [UIAlertController alertControllerWithTitle:@"已登录"
+        message:[NSString stringWithFormat:@"离线玩家：%@\n现在可以启动游戏了。", profile[@"name"]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [done addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            if (self.onDataChanged) self.onDataChanged();
+        }]];
+    [self presentViewController:done animated:YES completion:nil];
+}
+
 - (void)loadStage:(NCLRPlayerStage *)stage appearance:(NSDictionary *)profile {
     NSDictionary *skin = NCLRActiveTexture(profile, @"skins");
     NSDictionary *cape = NCLRActiveTexture(profile, @"capes");
@@ -3380,6 +3597,39 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     [self setupPage];
     NCLRStore *store = NCLRStore.shared;
     NCLRVersion *selected = store.selected;
+
+    // PCL-style quick offline login: type a name, tap to play.
+    UIView *loginCard = [self card];
+    UILabel *loginEyebrow = [self eyebrow:@"离线登录 · 快速切换玩家"];
+    loginEyebrow.textColor = NCLRAccent();
+    NCLRAuth *loginAuth = NCLRAuth.shared;
+    UITextField *nameField = [[UITextField alloc] init];
+    nameField.translatesAutoresizingMaskIntoConstraints = NO;
+    nameField.text = loginAuth.offlineProfile[@"name"] ?: loginAuth.name ?: @"Player";
+    nameField.placeholder = @"输入你的游戏名";
+    nameField.borderStyle = UITextBorderStyleRoundedRect;
+    nameField.returnKeyType = UIReturnKeyDone;
+    nameField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    nameField.autocorrectionType = UITextAutocorrectionTypeNo;
+    nameField.delegate = self;
+    nameField.textColor = NCLRColor(0.95, 0.95, 0.95, 1.0);
+    nameField.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    // Rounded-rect border style already draws a field; tint the placeholder.
+    UIButton *quickLogin = [self button:@"登录 / 更新玩家名" action:@selector(quickLoginTapped) primary:YES];
+    [quickLogin.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    self.nameField = nameField;
+    UIStackView *loginStack = [[UIStackView alloc] initWithArrangedSubviews:@[loginEyebrow, nameField, quickLogin]];
+    loginStack.axis = UILayoutConstraintAxisVertical;
+    loginStack.spacing = 9.0;
+    loginStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [loginCard addSubview:loginStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [loginStack.leadingAnchor constraintEqualToAnchor:loginCard.leadingAnchor constant:16.0],
+        [loginStack.trailingAnchor constraintEqualToAnchor:loginCard.trailingAnchor constant:-16.0],
+        [loginStack.topAnchor constraintEqualToAnchor:loginCard.topAnchor constant:14.0],
+        [loginStack.bottomAnchor constraintEqualToAnchor:loginCard.bottomAnchor constant:-14.0],
+    ]];
+    [self.stack addArrangedSubview:loginCard];
 
     UIView *hero = [self card];
     hero.backgroundColor = NCLRSunkenSurface();
@@ -4566,6 +4816,27 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     ]];
     [self.stack addArrangedSubview:account];
     [self.stack addArrangedSubview:[self skinCard]];
+
+    // PCL-style third-party (authlib-injector) external login.
+    UIView *externalCard = [self card];
+    UILabel *externalTitle = [self eyebrow:@"第三方认证登录 · authlib-injector"];
+    externalTitle.textColor = NCLRAccent();
+    UILabel *externalText = [self label:@"填入外置登录皮肤站（如 LittleSkin）的服务器地址与账号，用该站的角色名和 UUID 登录。\n注意：iOS 引擎不加载注入 agent，外置服务器的正版校验由皮肤站完成，游戏内以角色名/皮肤呈现。"
+                                   size:11.0 weight:UIFontWeightRegular
+                                  color:NCLRColor(0.64, 0.64, 0.64, 1.0)];
+    UIButton *externalBtn = [self button:@"使用第三方认证登录" action:@selector(externalLoginTapped) primary:NO];
+    UIStackView *externalStack = [[UIStackView alloc] initWithArrangedSubviews:@[externalTitle, externalText, externalBtn]];
+    externalStack.axis = UILayoutConstraintAxisVertical;
+    externalStack.spacing = 9.0;
+    externalStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [externalCard addSubview:externalStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [externalStack.leadingAnchor constraintEqualToAnchor:externalCard.leadingAnchor constant:16.0],
+        [externalStack.trailingAnchor constraintEqualToAnchor:externalCard.trailingAnchor constant:-16.0],
+        [externalStack.topAnchor constraintEqualToAnchor:externalCard.topAnchor constant:14.0],
+        [externalStack.bottomAnchor constraintEqualToAnchor:externalCard.bottomAnchor constant:-14.0],
+    ]];
+    [self.stack addArrangedSubview:externalCard];
 }
 
 - (UIView *)skinCard {
@@ -4867,6 +5138,79 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
                      completion:^(BOOL finished) { [mask removeFromSuperview]; }];
 }
 
+- (void)externalLoginTapped {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"第三方认证登录"
+        message:@"填入 authlib-injector 皮肤站信息（服务器地址通常以 /api/yggdrasil 结尾）"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"https://littleskin.cn/api/yggdrasil";
+        field.text = [[NSUserDefaults standardUserDefaults] stringForKey:@"NCLRExternalServer"] ?: @"https://littleskin.cn/api/yggdrasil";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.keyboardType = UIKeyboardTypeURL;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"账号 / 邮箱";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"密码";
+        field.secureTextEntry = YES;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"登录" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+        NSString *server = [alert.textFields[0].text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSString *user = alert.textFields[1].text ?: @"";
+        NSString *pass = alert.textFields[2].text ?: @"";
+        if (server.length == 0 || user.length == 0 || pass.length == 0) {
+            [self showExternalMessage:@"服务器、账号和密码都要填写。"];
+            return;
+        }
+        [[NSUserDefaults standardUserDefaults] setObject:server forKey:@"NCLRExternalServer"];
+        [self showExternalMessage:@"正在连接认证服务器…" autoDismiss:YES];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSString *error = nil;
+            NSDictionary *result = [NCLRRemoteImporter authenticateWithServer:server
+                                                                         user:user
+                                                                     password:pass
+                                                                        error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error || result == nil) {
+                    [self showExternalMessage:error ?: @"认证失败"];
+                    return;
+                }
+                NSDictionary *profile = [NCLRAuth.shared loginExternalProfile:result];
+                if (profile == nil) {
+                    [self showExternalMessage:@"角色名无效或 UUID 无法解析。"];
+                    return;
+                }
+                if (self.onDataChanged) self.onDataChanged();
+                [self showExternalMessage:[NSString stringWithFormat:@"已登录第三方角色：%@", profile[@"name"]]];
+            });
+        });
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showExternalMessage:(NSString *)message {
+    [self showExternalMessage:message autoDismiss:NO];
+}
+
+- (void)showExternalMessage:(NSString *)message autoDismiss:(BOOL)autoDismiss {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"第三方认证"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    if (!autoDismiss) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    }
+    [self presentViewController:alert animated:YES completion:nil];
+    if (autoDismiss) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (alert.presentingViewController) [alert dismissViewControllerAnimated:YES completion:nil];
+        });
+    }
+}
+
 - (void)loginTapped {
     if (NCLRAuth.shared.token.length > 0) {
         [NCLRAuth.shared logout];
@@ -5047,7 +5391,7 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
 @property (nonatomic, strong) UISwitch *keyVisibleSwitch;
 @end
 
-@interface NCLRSettingsController : NCLRPageController
+@interface NCLRSettingsController : NCLRPageController <UIDocumentPickerDelegate>
 @property (nonatomic, strong) UILabel *downloadConcurrencyValue;
 @end
 
@@ -5079,6 +5423,66 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
         [themeStack.bottomAnchor constraintEqualToAnchor:theme.bottomAnchor constant:-14.0],
     ]];
     [self.stack addArrangedSubview:theme];
+
+    // PCL-style launcher appearance: accent color + background.
+    UIView *appearance = [self card];
+    UILabel *appearanceTitle = [self eyebrow:@"启动器外观 · PCL 风格"];
+    appearanceTitle.textColor = NCLRAccent();
+    UILabel *appearanceHint = [self label:@"选择主题色和背景，让启动器更像 PCL2。设置会保存。"
+                                     size:11.0 weight:UIFontWeightRegular
+                                    color:NCLRColor(0.66, 0.66, 0.66, 1.0)];
+
+    // Accent color swatches.
+    NSArray *accentColors = @[
+        [UIColor colorWithRed:0.36 green:0.62 blue:0.98 alpha:1],
+        [UIColor colorWithRed:0.00 green:0.66 blue:0.56 alpha:1],
+        [UIColor colorWithRed:0.55 green:0.42 blue:0.94 alpha:1],
+        [UIColor colorWithRed:0.94 green:0.38 blue:0.42 alpha:1],
+        [UIColor colorWithRed:0.90 green:0.54 blue:0.24 alpha:1],
+        [UIColor colorWithRed:0.35 green:0.38 blue:0.45 alpha:1],
+    ];
+    NSInteger selectedAccent = [NSUserDefaults.standardUserDefaults integerForKey:kNCLRCustomAccentKey];
+    if ([NSUserDefaults.standardUserDefaults objectForKey:kNCLRCustomAccentKey] == nil) selectedAccent = 0;
+    UIStackView *swatches = [[UIStackView alloc] init];
+    swatches.axis = UILayoutConstraintAxisHorizontal;
+    swatches.spacing = 10.0;
+    for (NSInteger i = 0; i < accentColors.count; i++) {
+        UIButton *swatch = [UIButton buttonWithType:UIButtonTypeCustom];
+        swatch.translatesAutoresizingMaskIntoConstraints = NO;
+        swatch.backgroundColor = accentColors[i];
+        swatch.layer.cornerRadius = 9.0;
+        swatch.tag = 1000 + i;
+        [swatch addTarget:self action:@selector(accentTapped:) forControlEvents:UIControlEventTouchUpInside];
+        swatch.layer.borderWidth = (i == selectedAccent) ? 3.0 : 0.0;
+        swatch.layer.borderColor = NCLRColor(0.95, 0.95, 0.95, 1.0).CGColor;
+        [swatch.widthAnchor constraintEqualToConstant:30.0].active = YES;
+        [swatch.heightAnchor constraintEqualToConstant:30.0].active = YES;
+        [swatches addArrangedSubview:swatch];
+    }
+
+    // Background gradient presets + custom image picker.
+    NSInteger selectedBg = [NSUserDefaults.standardUserDefaults integerForKey:kNCLRBackgroundGradientKey];
+    NSArray *bgNames = @[@"浅蓝", @"蓝紫", @"青绿", @"暖阳", @"深空"];
+    UISegmentedControl *bgSegment = [[UISegmentedControl alloc] initWithItems:bgNames];
+    bgSegment.selectedSegmentIndex = (selectedBg >= 0 && selectedBg < (NSInteger)bgNames.count) ? selectedBg : 0;
+    bgSegment.tag = 2000;
+    [bgSegment addTarget:self action:@selector(backgroundChanged:) forControlEvents:UIControlEventValueChanged];
+    UIButton *pickBg = [self button:@"从相册 / 文件选择自定义背景" action:@selector(pickBackgroundTapped) primary:NO];
+    UIButton *clearBg = [self button:@"恢复默认背景" action:@selector(clearBackgroundTapped) primary:NO];
+
+    UIStackView *appearanceStack = [[UIStackView alloc] initWithArrangedSubviews:
+        @[appearanceTitle, appearanceHint, swatches, bgSegment, pickBg, clearBg]];
+    appearanceStack.axis = UILayoutConstraintAxisVertical;
+    appearanceStack.spacing = 9.0;
+    appearanceStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [appearance addSubview:appearanceStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [appearanceStack.leadingAnchor constraintEqualToAnchor:appearance.leadingAnchor constant:16.0],
+        [appearanceStack.trailingAnchor constraintEqualToAnchor:appearance.trailingAnchor constant:-16.0],
+        [appearanceStack.topAnchor constraintEqualToAnchor:appearance.topAnchor constant:14.0],
+        [appearanceStack.bottomAnchor constraintEqualToAnchor:appearance.bottomAnchor constant:-14.0],
+    ]];
+    [self.stack addArrangedSubview:appearance];
 
     UIView *downloads = [self card];
     UILabel *downloadsTitle = [self eyebrow:@"资源下载"];
@@ -5185,6 +5589,72 @@ static NSArray<SCNMaterial *> *NCLRPlayerMaterials(UIImage *atlas, NSInteger u, 
     [clear setTitleColor:[UIColor colorWithRed:0.75 green:0.12 blue:0.12 alpha:1.0]
                 forState:UIControlStateNormal];
     [self.stack addArrangedSubview:clear];
+}
+
+- (void)accentTapped:(UIButton *)sender {
+    NSInteger idx = sender.tag - 1000;
+    [NSUserDefaults.standardUserDefaults setInteger:idx forKey:kNCLRCustomAccentKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NCLRAppearanceChangedNotification object:nil];
+    // Rebuild this page so the selected swatch border updates.
+    [self rebuildPage];
+}
+
+- (void)backgroundChanged:(UISegmentedControl *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegmentIndex forKey:kNCLRBackgroundGradientKey];
+    // A custom image overrides gradients; clear it when a preset is chosen.
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kNCLRBackgroundImageKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NCLRAppearanceChangedNotification object:nil];
+}
+
+- (void)pickBackgroundTapped {
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
+        initWithDocumentTypes:@[@"public.image"] inMode:UIDocumentPickerModeImport];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)clearBackgroundTapped {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kNCLRBackgroundImageKey];
+    [NSUserDefaults.standardUserDefaults setInteger:0 forKey:kNCLRBackgroundGradientKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NCLRAppearanceChangedNotification object:nil];
+    [self rebuildPage];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *url = urls.firstObject;
+    if (url == nil) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSData *data = [NSData dataWithContentsOfURL:url];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    UIImage *image = [UIImage imageWithData:data];
+    if (image == nil) {
+        [self showAppearanceMessage:@"无法读取该图片，请选择 PNG 或 JPG。"];
+        return;
+    }
+    NSString *name = [NSString stringWithFormat:@"bg-%@.png", NSUUID.UUID.UUIDString.lowercaseString];
+    NSString *path = [NCLRBackgroundDirectory() stringByAppendingPathComponent:name];
+    if (![UIImagePNGRepresentation(image) writeToFile:path atomically:YES]) {
+        [self showAppearanceMessage:@"背景图片保存失败。"];
+        return;
+    }
+    [NSUserDefaults.standardUserDefaults setObject:name forKey:kNCLRBackgroundImageKey];
+    [[NSNotificationCenter defaultCenter] postNotificationName:NCLRAppearanceChangedNotification object:nil];
+    [self showAppearanceMessage:@"启动器背景已更新。"];
+}
+
+- (void)showAppearanceMessage:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"外观"
+        message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)rebuildPage {
+    // Replace the current settings page with a fresh one to reflect saved state.
+    if (self.onDataChanged) self.onDataChanged();
 }
 
 - (void)pageBlurChanged:(UISwitch *)sender {
@@ -7014,6 +7484,81 @@ didCompleteWithError:(NSError *)error {
     if (failure && error) *error = failure;
     return result;
 }
+
++ (NSDictionary *)authenticateWithServer:(NSString *)server
+                                    user:(NSString *)user
+                                password:(NSString *)password
+                                   error:(NSString **)error {
+    NSString *base = [server stringByTrimmingCharactersInSet:
+                      NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    while (base.length > 0 && [base hasSuffix:@"/"]) {
+        base = [base substringToIndex:base.length - 1];
+    }
+    NSString *endpoint = [base hasSuffix:@"/api/yggdrasil"] ? base : [base stringByAppendingPathComponent:@"api/yggdrasil"];
+    NSString *urlString = [endpoint stringByAppendingPathComponent:@"authserver/authenticate"];
+    NSURL *address = [NSURL URLWithString:urlString];
+    if (!address) { if (error) *error = @"认证服务器地址无效"; return nil; }
+    NSDictionary *body = @{
+        @"agent": @{ @"name": @"Minecraft", @"version": @"1.0" },
+        @"username": user ?: @"",
+        @"password": password ?: @"",
+        @"clientToken": NSUUID.UUID.UUIDString,
+        @"requestUser": @YES,
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+    config.timeoutIntervalForRequest = 25;
+    config.timeoutIntervalForResource = 50;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:address];
+    request.HTTPMethod = @"POST";
+    request.HTTPBody = json;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:@"NCLR-Launcher/1.0" forHTTPHeaderField:@"User-Agent"];
+    __block NSData *result = nil;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *err) {
+        NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+        if (err) {
+            failure = err.localizedDescription;
+        } else if (status != 200 && status != 204) {
+            NSString *msg = nil;
+            id obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            if ([obj isKindOfClass:NSDictionary.class]) msg = NCLRString(obj[@"errorMessage"]);
+            failure = msg ?: [NSString stringWithFormat:@"HTTP %ld", (long)status];
+        } else {
+            result = data;
+        }
+        dispatch_semaphore_signal(finished);
+    }] resume];
+    // Watchdog: don't block forever if the server hangs.
+    if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)) != 0) {
+        [session invalidateAndCancel];
+        if (error) *error = @"连接超时（已自动取消）";
+        return nil;
+    }
+    [session finishTasksAndInvalidate];
+    if (failure) { if (error) *error = failure; return nil; }
+    NSDictionary *auth = result ? [NSJSONSerialization JSONObjectWithData:result options:0 error:nil] : nil;
+    if (![auth isKindOfClass:NSDictionary.class]) {
+        if (error) *error = @"认证服务器返回了无法解析的响应";
+        return nil;
+    }
+    NSArray *profiles = auth[@"selectedProfile"] ? @[auth[@"selectedProfile"]] : auth[@"availableProfiles"];
+    NSDictionary *selected = [profiles isKindOfClass:NSArray.class] ? profiles.firstObject : nil;
+    if (![selected isKindOfClass:NSDictionary.class]) {
+        if (error) *error = @"账号没有可用角色";
+        return nil;
+    }
+    return @{
+        @"name": NCLRString(selected[@"name"]) ?: user,
+        @"uuid": [[NCLRString(selected[@"id"]) ?: @"" stringByReplacingOccurrencesOfString:@"-" withString:@""] lowercaseString],
+        @"accessToken": NCLRString(auth[@"accessToken"]) ?: @"",
+        @"clientToken": NCLRString(auth[@"clientToken"]) ?: @"",
+        @"server": base,
+    };
+}
 @end
 
 /// First-run resource preparation: official jar and assets in, hzr-device out.
@@ -7588,12 +8133,20 @@ static CIContext *NCLRTransitionCIContext(void) {
 @property (nonatomic, assign) NSUInteger transitionGeneration;
 @property (nonatomic, assign) BOOL hasDisplayedPage;
 @property (nonatomic, assign) BOOL transitionInFlight;
+@property (nonatomic, strong) UIView *backdropView;
+@property (nonatomic, copy) NSString *backdropSignature;
+- (void)applyBackdrop;
 @end
 
 @implementation NCLRRootController
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = NCLRCanvas();
+    // PCL-style customizable backdrop behind the content area.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(applyBackdrop)
+                                                 name:NCLRAppearanceChangedNotification
+                                               object:nil];
 
     self.sidebar = [[UIView alloc] init];
     self.sidebar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -7673,6 +8226,58 @@ static CIContext *NCLRTransitionCIContext(void) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self.pageTransitionCoordinator updateSnapshotFrame];
+    [self applyBackdrop];
+}
+
+- (void)applyBackdrop {
+    NSInteger gidx = [NSUserDefaults.standardUserDefaults integerForKey:kNCLRBackgroundGradientKey];
+    NSString *img = NCLRBackgroundImagePath() ?: @"";
+    NSString *signature = [NSString stringWithFormat:@"%@|%ld", img, (long)gidx];
+    if (self.backdropView && [signature isEqualToString:self.backdropSignature]) {
+        // Keep the gradient layer in sync with the (constraint-driven) size.
+        for (CALayer *sub in self.backdropView.layer.sublayers) {
+            if ([sub isKindOfClass:CAGradientLayer.class]) sub.frame = self.backdropView.bounds;
+        }
+        return;
+    }
+    if (self.backdropView) [self.backdropView removeFromSuperview];
+    self.backdropSignature = signature;
+    UIView *backdrop = [[UIView alloc] initWithFrame:CGRectZero];
+    backdrop.translatesAutoresizingMaskIntoConstraints = NO;
+    backdrop.userInteractionEnabled = NO;
+    NSString *imagePath = NCLRBackgroundImagePath();
+    if (imagePath) {
+        UIImageView *imageView = [[UIImageView alloc] initWithImage:[UIImage imageWithContentsOfFile:imagePath]];
+        imageView.contentMode = UIViewContentModeScaleAspectFill;
+        imageView.clipsToBounds = YES;
+        imageView.translatesAutoresizingMaskIntoConstraints = NO;
+        [backdrop addSubview:imageView];
+        UIView *tint = [[UIView alloc] init];
+        tint.translatesAutoresizingMaskIntoConstraints = NO;
+        tint.backgroundColor = [[UIColor colorWithRed:0.92 green:0.95 blue:1.0 alpha:1] colorWithAlphaComponent:0.28];
+        [backdrop addSubview:tint];
+        [NSLayoutConstraint activateConstraints:@[
+            [imageView.leadingAnchor constraintEqualToAnchor:backdrop.leadingAnchor],
+            [imageView.trailingAnchor constraintEqualToAnchor:backdrop.trailingAnchor],
+            [imageView.topAnchor constraintEqualToAnchor:backdrop.topAnchor],
+            [imageView.bottomAnchor constraintEqualToAnchor:backdrop.bottomAnchor],
+            [tint.leadingAnchor constraintEqualToAnchor:backdrop.leadingAnchor],
+            [tint.trailingAnchor constraintEqualToAnchor:backdrop.trailingAnchor],
+            [tint.topAnchor constraintEqualToAnchor:backdrop.topAnchor],
+            [tint.bottomAnchor constraintEqualToAnchor:backdrop.bottomAnchor],
+        ]];
+    } else {
+        CAGradientLayer *gradient = NCLRBackdropLayer(CGRectZero);
+        [backdrop.layer insertSublayer:gradient atIndex:0];
+    }
+    self.backdropView = backdrop;
+    [self.view insertSubview:backdrop atIndex:0];
+    [NSLayoutConstraint activateConstraints:@[
+        [backdrop.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [backdrop.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [backdrop.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [backdrop.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    ]];
 }
 
 - (void)viewWillTransitionToSize:(CGSize)size
