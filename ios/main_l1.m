@@ -8195,20 +8195,9 @@ static CIContext *NCLRTransitionCIContext(void) {
     // PCL2-style left account panel (replaces the Swift sidebar visual).
     [self buildPCLLeftPanel];
 
-    // Keep the legacy Swift sidebar alive for selection/account updates, but do
-    // not mount its view — the PCL2 panel above is what the user sees.
-    __weak typeof(self) weakSelf = self;
-    self.sidebarController = [[NCLRSidebarController alloc]
-        initWithCanvasColor:NCLRCanvas()
-        selectionColor:NCLRSidebarSelectionColor()
-        selectedForegroundColor:NCLRSidebarSelectedForeground()
-        foregroundColor:NCLRSidebarUnselectedForeground()
-        accentColor:NCLRAccent()
-        selectionHandler:^(NSInteger page) {
-            [weakSelf showPage:page];
-        }];
-    [self addChildViewController:self.sidebarController];
-    [self.sidebarController didMoveToParentViewController:self];
+    // The legacy Swift sidebar is intentionally NOT instantiated: the PCL2
+    // left panel replaces it entirely. Mounting a SwiftUI hosting controller
+    // without its view was a source of startup crashes.
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(refreshAccount)
@@ -8348,7 +8337,11 @@ static CIContext *NCLRTransitionCIContext(void) {
     field.font = [UIFont systemFontOfSize:15.0];
     field.placeholder = @"玩家名称";
     field.delegate = (id<UITextFieldDelegate>)self;
-    field.text = NCLRAuth.shared.offlineProfile[@"name"] ?: NCLRAuth.shared.name ?: @"Player";
+    id rawName = NCLRAuth.shared.offlineProfile[@"name"];
+    NSString *initialName = [rawName isKindOfClass:NSString.class] ? rawName : nil;
+    if (initialName.length == 0) initialName = NCLRAuth.shared.name;
+    if (![initialName isKindOfClass:NSString.class] || initialName.length == 0) initialName = @"Player";
+    field.text = initialName;
     UIButton *chevron = [UIButton buttonWithType:UIButtonTypeSystem];
     [chevron setTitle:@"⌄" forState:UIControlStateNormal];
     chevron.titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
@@ -8423,8 +8416,10 @@ static CIContext *NCLRTransitionCIContext(void) {
 }
 
 - (void)pclRefreshAvatarAndName {
-    NSString *name = NCLRAuth.shared.offlineProfile[@"name"] ?: NCLRAuth.shared.name;
-    if (name.length == 0) name = @"Player";
+    id rawName = NCLRAuth.shared.offlineProfile[@"name"];
+    NSString *name = [rawName isKindOfClass:NSString.class] ? rawName : nil;
+    if (name.length == 0) name = NCLRAuth.shared.name;
+    if (![name isKindOfClass:NSString.class] || name.length == 0) name = @"Player";
     if (self.leftNameField && ![self.leftNameField isEditing]) self.leftNameField.text = name;
     NSString *urlString = NCLRAvatarURLForName(name);
     if (!urlString || !self.leftAvatar) return;
@@ -8625,12 +8620,17 @@ static CIContext *NCLRTransitionCIContext(void) {
 }
 
 - (void)updateNavigationSelectionForPage:(NSInteger)page animated:(BOOL)animated {
-    [self.sidebarController setSelectedPage:page animated:animated];
+    // The legacy Swift sidebar view is no longer mounted (PCL2 panel replaced
+    // it), so do not drive its SwiftUI state here.
     // Highlight the PCL2 top bar button matching the current page.
-    NSDictionary *mapping = @{ @0: self.navLaunch, @1: self.navDownload, @5: self.navSettings };
-    for (NSNumber *key in mapping) {
-        UIButton *button = mapping[key];
-        BOOL selected = [key integerValue] == page;
+    // Use a C array so nil buttons never go into an NSArray/NSDictionary literal
+    // (which would throw at runtime).
+    UIButton *buttons[3] = { self.navLaunch, self.navDownload, self.navSettings };
+    NSInteger buttonPages[3] = { 0, 1, 5 };
+    for (int i = 0; i < 3; i++) {
+        UIButton *button = buttons[i];
+        if (button == nil) continue;
+        BOOL selected = (buttonPages[i] == page);
         button.alpha = selected ? 1.0 : 0.7;
         button.titleLabel.font = [UIFont systemFontOfSize:15.0
                                                    weight:selected ? UIFontWeightBold : UIFontWeightMedium];
@@ -8816,12 +8816,8 @@ static CIContext *NCLRTransitionCIContext(void) {
 }
 
 - (void)refreshAccount {
-    NCLRAuth *auth = NCLRAuth.shared;
-    BOOL premium = auth.token.length > 0;
-    NSString *name = premium ? (auth.name.length ? auth.name : @"正版用户") : @"未登录";
-    [self.sidebarController updateAccountWithName:name
-                                          detail:@"Microsoft 账号"
-                                       avatarURL:auth.avatarURL];
+    // Swift sidebar view is not mounted in the PCL2 layout; only refresh the
+    // Objective-C left panel.
     [self pclRefreshAvatarAndName];
 }
 @end
