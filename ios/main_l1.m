@@ -8121,7 +8121,7 @@ static CIContext *NCLRTransitionCIContext(void) {
 }
 @end
 
-@interface NCLRRootController : UIViewController
+@interface NCLRRootController : UIViewController <UITextFieldDelegate>
 @property (nonatomic, strong) UIView *sidebar;
 @property (nonatomic, strong) NCLRSidebarController *sidebarController;
 @property (nonatomic, strong) UIView *content;
@@ -8135,7 +8135,27 @@ static CIContext *NCLRTransitionCIContext(void) {
 @property (nonatomic, assign) BOOL transitionInFlight;
 @property (nonatomic, strong) UIView *backdropView;
 @property (nonatomic, copy) NSString *backdropSignature;
+// PCL2-style chrome: top navigation bar + left account panel.
+@property (nonatomic, strong) UIView *topBar;
+@property (nonatomic, strong) UIButton *navLaunch;
+@property (nonatomic, strong) UIButton *navDownload;
+@property (nonatomic, strong) UIButton *navSettings;
+@property (nonatomic, strong) UIButton *navMore;
+@property (nonatomic, strong) UIImageView *leftAvatar;
+@property (nonatomic, strong) UITextField *leftNameField;
+@property (nonatomic, strong) UIButton *tabOffline;
+@property (nonatomic, strong) UIButton *tabPremium;
+@property (nonatomic, strong) NSLayoutConstraint *leftPanelWidth;
 - (void)applyBackdrop;
+- (void)buildPCLTopBar;
+- (void)buildPCLLeftPanel;
+- (UIButton *)pclTopButton:(NSString *)title tag:(NSInteger)tag;
+- (void)pclNavTapped:(UIButton *)sender;
+- (void)pclMoreTapped;
+- (void)pclLeftLogin;
+- (void)pclTabTapped:(UIButton *)sender;
+- (void)pclRefreshAvatarAndName;
+- (void)pclAlert:(NSString *)message;
 @end
 
 @implementation NCLRRootController
@@ -8148,26 +8168,35 @@ static CIContext *NCLRTransitionCIContext(void) {
                                                  name:NCLRAppearanceChangedNotification
                                                object:nil];
 
+    // PCL2-style top navigation bar (start / download / settings / more).
+    [self buildPCLTopBar];
+
     self.sidebar = [[UIView alloc] init];
     self.sidebar.translatesAutoresizingMaskIntoConstraints = NO;
-    self.sidebar.backgroundColor = NCLRCanvas();
+    self.sidebar.backgroundColor = [UIColor clearColor];
     self.sidebar.clipsToBounds = YES;
     [self.view addSubview:self.sidebar];
 
     self.content = [[UIView alloc] init];
     self.content.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:self.content];
+    self.leftPanelWidth = [self.sidebar.widthAnchor constraintEqualToConstant:252.0];
     [NSLayoutConstraint activateConstraints:@[
         [self.sidebar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [self.sidebar.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.sidebar.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
         [self.sidebar.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [self.sidebar.widthAnchor constraintEqualToConstant:228.0],
+        self.leftPanelWidth,
         [self.content.leadingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
         [self.content.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.content.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [self.content.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor],
         [self.content.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
     ]];
 
+    // PCL2-style left account panel (replaces the Swift sidebar visual).
+    [self buildPCLLeftPanel];
+
+    // Keep the legacy Swift sidebar alive for selection/account updates, but do
+    // not mount its view — the PCL2 panel above is what the user sees.
     __weak typeof(self) weakSelf = self;
     self.sidebarController = [[NCLRSidebarController alloc]
         initWithCanvasColor:NCLRCanvas()
@@ -8179,15 +8208,6 @@ static CIContext *NCLRTransitionCIContext(void) {
             [weakSelf showPage:page];
         }];
     [self addChildViewController:self.sidebarController];
-    UIView *sidebarView = self.sidebarController.view;
-    sidebarView.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.sidebar addSubview:sidebarView];
-    [NSLayoutConstraint activateConstraints:@[
-        [sidebarView.leadingAnchor constraintEqualToAnchor:self.sidebar.leadingAnchor],
-        [sidebarView.trailingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
-        [sidebarView.topAnchor constraintEqualToAnchor:self.sidebar.topAnchor],
-        [sidebarView.bottomAnchor constraintEqualToAnchor:self.sidebar.bottomAnchor],
-    ]];
     [self.sidebarController didMoveToParentViewController:self];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
@@ -8209,6 +8229,293 @@ static CIContext *NCLRTransitionCIContext(void) {
                                                  name:NCLRPageTransitionBlurPreferenceChangedNotification
                                                object:nil];
     [self showPage:self.initialPage];
+}
+
+#pragma mark - PCL2 chrome
+
+- (UIButton *)pclTopButton:(NSString *)title tag:(NSInteger)tag {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    button.tag = tag;
+    [button setTitle:title forState:UIControlStateNormal];
+    [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    button.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    [button addTarget:self action:@selector(pclNavTapped:) forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)buildPCLTopBar {
+    UIView *bar = [[UIView alloc] init];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.backgroundColor = [UIColor colorWithRed:0.13 green:0.46 blue:0.88 alpha:1.0];
+    [self.view addSubview:bar];
+    self.topBar = bar;
+
+   UILabel *brand = [[UILabel alloc] init];
+    brand.translatesAutoresizingMaskIntoConstraints = NO;
+    brand.text = @"PCL";
+    brand.textColor = [UIColor whiteColor];
+    brand.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightBold];
+    [bar addSubview:brand];
+
+    self.navLaunch = [self pclTopButton:@"启动" tag:0];
+    self.navDownload = [self pclTopButton:@"下载" tag:1];
+    self.navSettings = [self pclTopButton:@"设置" tag:5];
+    self.navMore = [self pclTopButton:@"更多" tag:-1];
+    UIStackView *nav = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.navLaunch, self.navDownload, self.navSettings, self.navMore
+    ]];
+    nav.translatesAutoresizingMaskIntoConstraints = NO;
+    nav.axis = UILayoutConstraintAxisHorizontal;
+    nav.alignment = UIStackViewAlignmentCenter;
+    nav.distribution = UIStackViewDistributionFill;
+    nav.spacing = 18.0;
+    [bar addSubview:nav];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [bar.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [bar.heightAnchor constraintEqualToConstant:48.0],
+        [brand.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16.0],
+        [brand.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [nav.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:22.0],
+        [nav.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [nav.trailingAnchor constraintLessThanOrEqualToAnchor:bar.trailingAnchor constant:-12.0],
+    ]];
+}
+
+- (void)buildPCLLeftPanel {
+    UIView *panel = [[UIView alloc] init];
+    panel.translatesAutoresizingMaskIntoConstraints = NO;
+    panel.backgroundColor = [UIColor whiteColor];
+    panel.clipsToBounds = YES;
+    [self.sidebar addSubview:panel];
+    [NSLayoutConstraint activateConstraints:@[
+        [panel.leadingAnchor constraintEqualToAnchor:self.sidebar.leadingAnchor],
+        [panel.trailingAnchor constraintEqualToAnchor:self.sidebar.trailingAnchor],
+        [panel.topAnchor constraintEqualToAnchor:self.sidebar.topAnchor],
+        [panel.bottomAnchor constraintEqualToAnchor:self.sidebar.bottomAnchor],
+    ]];
+
+    // 正版 / 离线 segmented tabs.
+    self.tabPremium = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.tabPremium.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.tabPremium setTitle:@"正版" forState:UIControlStateNormal];
+    self.tabPremium.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    [self.tabPremium setTitleColor:[UIColor colorWithRed:0.13 green:0.46 blue:0.88 alpha:1.0]
+                          forState:UIControlStateNormal];
+    self.tabPremium.tag = 1;
+    [self.tabPremium addTarget:self action:@selector(pclTabTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    self.tabOffline = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.tabOffline.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.tabOffline setTitle:@"离线" forState:UIControlStateNormal];
+    self.tabOffline.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+    self.tabOffline.backgroundColor = [UIColor colorWithRed:0.13 green:0.46 blue:0.88 alpha:1.0];
+    [self.tabOffline setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.tabOffline.layer.cornerRadius = 15.0;
+    self.tabOffline.clipsToBounds = YES;
+    self.tabOffline.tag = 0;
+    [self.tabOffline addTarget:self action:@selector(pclTabTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.tabOffline.heightAnchor constraintEqualToConstant:30.0].active = YES;
+
+    UIStackView *tabs = [[UIStackView alloc] initWithArrangedSubviews:@[self.tabPremium, self.tabOffline]];
+    tabs.translatesAutoresizingMaskIntoConstraints = NO;
+    tabs.axis = UILayoutConstraintAxisHorizontal;
+    tabs.distribution = UIStackViewDistributionEqualSpacing;
+    tabs.alignment = UIStackViewAlignmentCenter;
+    [panel addSubview:tabs];
+
+    // Pixel avatar.
+    UIImageView *avatar = [[UIImageView alloc] init];
+    avatar.translatesAutoresizingMaskIntoConstraints = NO;
+    avatar.contentMode = UIViewContentModeScaleAspectFit;
+    avatar.layer.cornerRadius = 8.0;
+    avatar.clipsToBounds = YES;
+    UIImage *placeholder = [UIImage systemImageNamed:@"person.fill"];
+    if (placeholder) avatar.image = placeholder;
+    self.leftAvatar = avatar;
+    [panel addSubview:avatar];
+
+    // Player-name field with a chevron on the right.
+    UITextField *field = [[UITextField alloc] init];
+    field.translatesAutoresizingMaskIntoConstraints = NO;
+    field.borderStyle = UITextBorderStyleRoundedRect;
+    field.returnKeyType = UIReturnKeyDone;
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.font = [UIFont systemFontOfSize:15.0];
+    field.placeholder = @"玩家名称";
+    field.delegate = (id<UITextFieldDelegate>)self;
+    field.text = NCLRAuth.shared.offlineProfile[@"name"] ?: NCLRAuth.shared.name ?: @"Player";
+    UIButton *chevron = [UIButton buttonWithType:UIButtonTypeSystem];
+    [chevron setTitle:@"⌄" forState:UIControlStateNormal];
+    chevron.titleLabel.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightBold];
+    [chevron setTitleColor:[UIColor grayColor] forState:UIControlStateNormal];
+    [chevron addTarget:self action:@selector(pclLeftLogin) forControlEvents:UIControlEventTouchUpInside];
+    chevron.frame = CGRectMake(0, 0, 34, 30);
+    field.rightView = chevron;
+    field.rightViewMode = UITextFieldViewModeAlways;
+    field.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 8, 1)];
+    field.leftViewMode = UITextFieldViewModeAlways;
+    self.leftNameField = field;
+    [panel addSubview:field];
+
+    // Download-game button with subtitle.
+    UIButton *download = [UIButton buttonWithType:UIButtonTypeSystem];
+    download.translatesAutoresizingMaskIntoConstraints = NO;
+    download.layer.cornerRadius = 8.0;
+    download.layer.borderWidth = 1.0;
+    download.layer.borderColor = [UIColor colorWithRed:0.13 green:0.46 blue:0.88 alpha:1.0].CGColor;
+    [download setTitle:@"下载游戏" forState:UIControlStateNormal];
+    [download setTitleColor:[UIColor colorWithRed:0.13 green:0.46 blue:0.88 alpha:1.0]
+                   forState:UIControlStateNormal];
+    download.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+    [download addTarget:self action:@selector(pclNavTapped:) forControlEvents:UIControlEventTouchUpInside];
+    download.tag = 1;
+    [download.heightAnchor constraintEqualToConstant:52.0].active = YES;
+
+    UILabel *downloadSub = [[UILabel alloc] init];
+    downloadSub.translatesAutoresizingMaskIntoConstraints = NO;
+    downloadSub.text = @"未找到可用的游戏版本";
+    downloadSub.textColor = [UIColor colorWithWhite:0.55 alpha:1.0];
+    downloadSub.font = [UIFont systemFontOfSize:11.0];
+    downloadSub.textAlignment = NSTextAlignmentCenter;
+
+    // Version-select button.
+    UIButton *version = [UIButton buttonWithType:UIButtonTypeSystem];
+    version.translatesAutoresizingMaskIntoConstraints = NO;
+    version.layer.cornerRadius = 8.0;
+    version.layer.borderWidth = 1.0;
+    version.layer.borderColor = [UIColor colorWithWhite:0.75 alpha:1.0].CGColor;
+    [version setTitle:@"版本选择" forState:UIControlStateNormal];
+    [version setTitleColor:[UIColor colorWithWhite:0.25 alpha:1.0] forState:UIControlStateNormal];
+    version.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    [version addTarget:self action:@selector(pclNavTapped:) forControlEvents:UIControlEventTouchUpInside];
+    version.tag = 1;
+    [version.heightAnchor constraintEqualToConstant:46.0].active = YES;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [tabs.topAnchor constraintEqualToAnchor:panel.safeAreaLayoutGuide.topAnchor constant:14.0],
+        [tabs.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:16.0],
+        [tabs.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-16.0],
+        [avatar.topAnchor constraintEqualToAnchor:tabs.bottomAnchor constant:44.0],
+        [avatar.centerXAnchor constraintEqualToAnchor:panel.centerXAnchor],
+        [avatar.widthAnchor constraintEqualToConstant:80.0],
+        [avatar.heightAnchor constraintEqualToConstant:80.0],
+        [field.topAnchor constraintEqualToAnchor:avatar.bottomAnchor constant:26.0],
+        [field.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:20.0],
+        [field.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-20.0],
+        [field.heightAnchor constraintEqualToConstant:34.0],
+        [download.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:20.0],
+        [download.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-20.0],
+        [download.bottomAnchor constraintEqualToAnchor:downloadSub.topAnchor constant:-2.0],
+        [downloadSub.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:20.0],
+        [downloadSub.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-20.0],
+        [downloadSub.bottomAnchor constraintEqualToAnchor:version.topAnchor constant:-12.0],
+        [version.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:20.0],
+        [version.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-20.0],
+        [version.bottomAnchor constraintEqualToAnchor:panel.safeAreaLayoutGuide.bottomAnchor constant:-20.0],
+    ]];
+
+    [self pclRefreshAvatarAndName];
+}
+
+- (void)pclRefreshAvatarAndName {
+    NSString *name = NCLRAuth.shared.offlineProfile[@"name"] ?: NCLRAuth.shared.name;
+    if (name.length == 0) name = @"Player";
+    if (self.leftNameField && ![self.leftNameField isEditing]) self.leftNameField.text = name;
+    NSString *urlString = NCLRAvatarURLForName(name);
+    if (!urlString || !self.leftAvatar) return;
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) return;
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
+        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (!data || error) return;
+        UIImage *image = [UIImage imageWithData:data];
+        if (!image) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.leftAvatar.image = image;
+        });
+    }];
+    [task resume];
+}
+
+- (void)pclNavTapped:(UIButton *)sender {
+    NSInteger page = sender.tag;
+    if (page == -1) {
+        [self pclMoreTapped];
+        return;
+    }
+    [self showPage:page];
+}
+
+- (void)pclMoreTapped {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"更多"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    NSArray *items = @[
+        @{ @"title": @"模组管理", @"page": @2 },
+        @{ @"title": @"光影包", @"page": @3 },
+        @{ @"title": @"资源包", @"page": @4 },
+        @{ @"title": @"账号管理", @"page": @6 },
+        @{ @"title": @"设置", @"page": @5 },
+    ];
+    for (NSDictionary *item in items) {
+        UIAlertAction *action = [UIAlertAction actionWithTitle:item[@"title"]
+                                                        style:UIAlertActionStyleDefault
+                                                      handler:^(UIAlertAction *a) {
+            [weakSelf showPage:[item[@"page"] integerValue]];
+        }];
+        [sheet addAction:action];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.navMore;
+    sheet.popoverPresentationController.sourceRect = self.navMore.bounds;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)pclTabTapped:(UIButton *)sender {
+    if (sender.tag == 1) {
+        // 正版 -> account page
+        [self showPage:6];
+    } else {
+        // 离线 -> focus the name field for quick login
+        [self.leftNameField becomeFirstResponder];
+    }
+}
+
+- (void)pclLeftLogin {
+    NSString *name = [self.leftNameField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (name.length == 0 || name.length > 16 ||
+        [name rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"] invertedSet]].location != NSNotFound) {
+        [self pclAlert:@"玩家名无效。请使用 1–16 位英文字母、数字或下划线。"];
+        return;
+    }
+    [[NCLRAuth shared] loginOfflineWithName:name];
+    [self.leftNameField resignFirstResponder];
+    [self pclRefreshAvatarAndName];
+    [self pclAlert:[NSString stringWithFormat:@"已登录：%@\n点击顶部「启动」即可进入游戏。", name]];
+}
+
+- (void)pclAlert:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"NCLR"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == self.leftNameField) {
+        [self pclLeftLogin];
+        return NO;
+    }
+    return YES;
 }
 
 - (void)dealloc {
@@ -8319,6 +8626,15 @@ static CIContext *NCLRTransitionCIContext(void) {
 
 - (void)updateNavigationSelectionForPage:(NSInteger)page animated:(BOOL)animated {
     [self.sidebarController setSelectedPage:page animated:animated];
+    // Highlight the PCL2 top bar button matching the current page.
+    NSDictionary *mapping = @{ @0: self.navLaunch, @1: self.navDownload, @5: self.navSettings };
+    for (NSNumber *key in mapping) {
+        UIButton *button = mapping[key];
+        BOOL selected = [key integerValue] == page;
+        button.alpha = selected ? 1.0 : 0.7;
+        button.titleLabel.font = [UIFont systemFontOfSize:15.0
+                                                   weight:selected ? UIFontWeightBold : UIFontWeightMedium];
+    }
 }
 
 - (void)detachController:(UIViewController *)controller {
@@ -8506,6 +8822,7 @@ static CIContext *NCLRTransitionCIContext(void) {
     [self.sidebarController updateAccountWithName:name
                                           detail:@"Microsoft 账号"
                                        avatarURL:auth.avatarURL];
+    [self pclRefreshAvatarAndName];
 }
 @end
 
