@@ -8389,6 +8389,13 @@ static CIContext *NCLRTransitionCIContext(void) {
     version.tag = 1;
     [version.heightAnchor constraintEqualToConstant:46.0].active = YES;
 
+    // FIX crash: these three views were constrained but never added to the
+    // hierarchy, so activating cross-view constraints threw
+    // "no common ancestor" at startup. They must share `panel` as ancestor.
+    [panel addSubview:download];
+    [panel addSubview:downloadSub];
+    [panel addSubview:version];
+
     [NSLayoutConstraint activateConstraints:@[
         [tabs.topAnchor constraintEqualToAnchor:panel.safeAreaLayoutGuide.topAnchor constant:14.0],
         [tabs.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:16.0],
@@ -8401,6 +8408,7 @@ static CIContext *NCLRTransitionCIContext(void) {
         [field.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:20.0],
         [field.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-20.0],
         [field.heightAnchor constraintEqualToConstant:34.0],
+        [download.topAnchor constraintEqualToAnchor:field.bottomAnchor constant:22.0],
         [download.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:20.0],
         [download.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-20.0],
         [download.bottomAnchor constraintEqualToAnchor:downloadSub.topAnchor constant:-2.0],
