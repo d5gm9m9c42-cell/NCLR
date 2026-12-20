@@ -89,7 +89,7 @@ jobs:
           grep -F 'Decode(Tag(' "$RUNNER_TEMP/nclr-compat-before.log"
           "$executable" "$root/ios/wasm-std" "$fixture" > "$RUNNER_TEMP/nclr-compat-after.log" 2>&1
           cat "$RUNNER_TEMP/nclr-compat-after.log"
-      - name: Package NCLR
+      - name: Package NCLR (official 1.2.0, offline login unrestricted)
         env:
           HORIZON_DIR: ${{ runner.temp }}/horizon
         run: |
@@ -100,19 +100,38 @@ jobs:
             MAIN_SOURCE="$PWD/ios/main_l1.m" \
             INFO_PLIST="$PWD/ios/Info-launcher.plist" \
             BUNDLE_ID=dev.zrxmaxlnx.nclr \
-            IPA_NAME=NCLR-V1.2.0-unsigned.ipa \
+            IPA_NAME=NCLR-V1.2.0-offline-unlocked.ipa \
             ICON_DIR="$PWD/ios/icons" \
             RESOURCE_DIR="" SHIP_BUNDLE="" \
             WASM_STD_DIR="$PWD/ios/wasm-std" \
-            BUILD_DIR="$PWD/build-nclr" DIST_DIR="$PWD/dist-nclr" \
+            BUILD_DIR="$PWD/build-offline" DIST_DIR="$PWD/dist-offline" \
             bash ios/build.sh
-      - name: Upload IPA artifact
+      - name: Package NCLR (PCL2 custom)
+        env:
+          HORIZON_DIR: ${{ runner.temp }}/horizon
+        run: |
+          set -euxo pipefail
+          BUILD_NUMBER="$(TZ=Asia/Shanghai date +%Y%m%d%H%M)" \
+          HORIZON_DIR="$HORIZON_DIR" PROFILE=fast \
+            APP_NAME=NCLR \
+            MAIN_SOURCE="$PWD/ios/main_l1_pcl2.m" \
+            INFO_PLIST="$PWD/ios/Info-launcher.plist" \
+            BUNDLE_ID=dev.zrxmaxlnx.nclr \
+            IPA_NAME=NCLR-V1.2.0-PCL2-unsigned.ipa \
+            ICON_DIR="$PWD/ios/icons" \
+            RESOURCE_DIR="" SHIP_BUNDLE="" \
+            WASM_STD_DIR="$PWD/ios/wasm-std" \
+            BUILD_DIR="$PWD/build-pcl2" DIST_DIR="$PWD/dist-pcl2" \
+            bash ios/build.sh
+      - name: Upload IPA artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: NCLR-V1.2.0-unsigned
+          name: NCLR-V1.2.0-custom-builds
           path: |
-            dist-nclr/*.ipa
-            dist-nclr/*.manifest.json
+            dist-offline/*.ipa
+            dist-offline/*.manifest.json
+            dist-pcl2/*.ipa
+            dist-pcl2/*.manifest.json
             ${{ runner.temp }}/nclr-compat-before.log
             ${{ runner.temp }}/nclr-compat-after.log
           if-no-files-found: error
