@@ -136,16 +136,15 @@ static NSString *NCLRString(id value);
 static NSString *NCLRDocuments(void);
 
 static BOOL NCLRRequiresMicrosoftAccount(void) {
+    // 已取消“离线登录必须使用正版账户”限制：离线账号始终可用。
+    // 保留原配置文件读写以兼容旧安装，但无论配置如何都返回 NO。
     NSString *path = [NCLRDocuments() stringByAppendingPathComponent:@"account-settings.json"];
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data && ![NSFileManager.defaultManager fileExistsAtPath:path]) {
-        [@"{\n  \"必须使用正版账户\": true\n}\n" writeToFile:path atomically:YES
+        [@"{\n  \"必须使用正版账户\": false\n}\n" writeToFile:path atomically:YES
                                             encoding:NSUTF8StringEncoding error:nil];
-        return YES;
     }
-    id json = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    id value = [json isKindOfClass:NSDictionary.class] ? json[@"必须使用正版账户"] : nil;
-    return value != (__bridge id)kCFBooleanFalse;
+    return NO;
 }
 
 /// Offline accounts live beside the game as one JSON file each in Documents/account.
